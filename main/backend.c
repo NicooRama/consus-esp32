@@ -98,11 +98,12 @@ static void wav_header(uint8_t h[44], uint32_t data_bytes)
     memcpy(h + 40, &data_bytes, 4);
 }
 
-backend_result_t backend_chat_audio(const int16_t *pcm, size_t samples, char **reply)
+// Opens POST `path` and uploads the recording as multipart (session_id + audio WAV).
+// Returns the client with headers fetched, or NULL (and *result set) on failure.
+static esp_http_client_handle_t upload_audio(const char *path, const int16_t *pcm, size_t samples,
+                                             backend_result_t *result)
 {
-    *reply = NULL;
     const uint32_t pcm_bytes = samples * sizeof(int16_t);
-
     char head[384];
     int head_len = snprintf(head, sizeof(head),
                             "--" BOUNDARY "\r\n"
@@ -117,51 +118,286 @@ backend_result_t backend_chat_audio(const int16_t *pcm, size_t samples, char **r
     wav_header(wav, pcm_bytes);
     const int total = head_len + sizeof(wav) + pcm_bytes + (sizeof(tail) - 1);
 
-    esp_http_client_handle_t client = open_post("/chat", "multipart/form-data; boundary=" BOUNDARY, CHAT_TIMEOUT_MS);
+    *result = BACKEND_ERROR;
+    esp_http_client_handle_t client = open_post(path, "multipart/form-data; boundary=" BOUNDARY, CHAT_TIMEOUT_MS);
     if (!client) {
-        return BACKEND_ERROR;
+        return NULL;
     }
-
-    backend_result_t result = BACKEND_NETWORK;
+    *result = BACKEND_NETWORK;
     if (esp_http_client_open(client, total) != ESP_OK) {
-        ESP_LOGE(TAG, "chat: could not connect");
-        goto done;
+        ESP_LOGE(TAG, "%s: could not connect", path);
+        goto fail;
     }
     if (!write_all(client, head, head_len) || !write_all(client, wav, sizeof(wav)) ||
         !write_all(client, pcm, pcm_bytes) || !write_all(client, tail, sizeof(tail) - 1)) {
-        ESP_LOGE(TAG, "chat: upload failed");
-        goto done;
+        ESP_LOGE(TAG, "%s: upload failed", path);
+        goto fail;
     }
-
     esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
-    result = status_to_result(status);
-    ESP_LOGI(TAG, "chat: HTTP %d (%u bytes of audio sent)", status, (unsigned)pcm_bytes);
+    *result = status_to_result(status);
+    ESP_LOGI(TAG, "%s: HTTP %d (%u bytes of audio sent)", path, status, (unsigned)pcm_bytes);
+    if (*result != BACKEND_OK) {
+        char body[200] = "";
+        int n = read_full(client, body, sizeof(body) - 1);
+        body[n > 0 ? n : 0] = '\0';
+        ESP_LOGW(TAG, "%s: %s", path, body);
+        goto fail;
+    }
+    return client;
 
+fail:
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return NULL;
+}
+
+backend_result_t backend_chat_audio(const int16_t *pcm, size_t samples, char **reply)
+{
+    *reply = NULL;
+    backend_result_t result;
+    esp_http_client_handle_t client = upload_audio("/chat", pcm, samples, &result);
+    if (!client) {
+        return result;
+    }
     char *body = heap_caps_calloc(1, MAX_REPLY_BYTES + 1, MALLOC_CAP_SPIRAM);
     if (!body) {
         result = BACKEND_ERROR;
         goto done;
     }
     int len = read_full(client, body, MAX_REPLY_BYTES);
-    if (result == BACKEND_OK) {
-        cJSON *json = cJSON_ParseWithLength(body, len);
-        const cJSON *resp = cJSON_GetObjectItemCaseSensitive(json, "response");
-        if (cJSON_IsString(resp) && resp->valuestring) {
-            *reply = strdup(resp->valuestring);
-        } else {
-            ESP_LOGE(TAG, "chat: unexpected body: %.200s", body);
-            result = BACKEND_ERROR;
-        }
-        cJSON_Delete(json);
+    cJSON *json = cJSON_ParseWithLength(body, len);
+    const cJSON *resp = cJSON_GetObjectItemCaseSensitive(json, "response");
+    if (cJSON_IsString(resp) && resp->valuestring) {
+        *reply = strdup(resp->valuestring);
     } else {
-        ESP_LOGW(TAG, "chat: %.200s", body);
+        ESP_LOGE(TAG, "chat: unexpected body: %.200s", body);
+        result = BACKEND_ERROR;
     }
+    cJSON_Delete(json);
     free(body);
 
 done:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+    return result;
+}
+
+/* ---- Server-sent events ---------------------------------------------------------------- */
+
+#define SSE_LINE_MAX  (64 * 1024)  // a ui_blocks frame with many cards is one long line
+#define SSE_READ      64           // small reads: esp_http_client_read waits to fill the buffer
+
+typedef struct {
+    const backend_stream_cb_t *cb;
+    char event[24];
+    char *reply;
+    size_t reply_len, reply_cap;
+    bool done;
+    bool failed;
+} sse_state_t;
+
+static void reply_append(sse_state_t *st, const char *text)
+{
+    size_t n = strlen(text);
+    if (st->reply_len + n + 1 > st->reply_cap) {
+        size_t cap = (st->reply_len + n + 1) * 2;
+        char *r = heap_caps_realloc(st->reply, cap, MALLOC_CAP_SPIRAM);
+        if (!r) {
+            return;
+        }
+        st->reply = r;
+        st->reply_cap = cap;
+    }
+    memcpy(st->reply + st->reply_len, text, n + 1);
+    st->reply_len += n;
+}
+
+static void sse_dispatch(sse_state_t *st, const char *data)
+{
+    cJSON *json = cJSON_Parse(data);
+    const backend_stream_cb_t *cb = st->cb;
+    const cJSON *text = cJSON_GetObjectItem(json, "text");
+    const char *t = cJSON_IsString(text) ? text->valuestring : NULL;
+
+    if (!strcmp(st->event, "token") && t) {
+        reply_append(st, t);
+        if (cb->on_token) {
+            cb->on_token(t, cb->ctx);
+        }
+    } else if (!strcmp(st->event, "phase") && t) {
+        if (cb->on_phase) {
+            cb->on_phase(t, cb->ctx);
+        }
+    } else if (!strcmp(st->event, "ui_blocks")) {
+        const cJSON *blocks = cJSON_GetObjectItem(json, "blocks");
+        if (cJSON_IsArray(blocks) && cb->on_blocks) {
+            cb->on_blocks(blocks, cb->ctx);
+        }
+    } else if (!strcmp(st->event, "error")) {
+        ESP_LOGW(TAG, "stream error: %s", t ? t : data);
+        if (t && st->reply_len == 0) {
+            reply_append(st, t);  // the server's message is still worth showing and saying
+            if (cb->on_token) {
+                cb->on_token(t, cb->ctx);
+            }
+        }
+        st->failed = st->reply_len == 0;
+    } else if (!strcmp(st->event, "done")) {
+        st->done = true;
+    }
+    cJSON_Delete(json);
+}
+
+backend_result_t backend_chat_stream(const int16_t *pcm, size_t samples, const backend_stream_cb_t *cb,
+                                     char **reply)
+{
+    *reply = NULL;
+    backend_result_t result;
+    esp_http_client_handle_t client = upload_audio("/chat/stream", pcm, samples, &result);
+    if (!client) {
+        return result;
+    }
+
+    sse_state_t st = {.cb = cb};
+    char *line = heap_caps_malloc(SSE_LINE_MAX, MALLOC_CAP_SPIRAM);
+    char *data = heap_caps_malloc(SSE_LINE_MAX, MALLOC_CAP_SPIRAM);
+    if (!line || !data) {
+        result = BACKEND_ERROR;
+        goto out;
+    }
+    size_t line_len = 0, data_len = 0;
+    bool overflow = false;
+    char buf[SSE_READ];
+    while (!st.done) {
+        int n = esp_http_client_read(client, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\r') {
+                continue;
+            }
+            if (c != '\n') {
+                if (line_len < SSE_LINE_MAX - 1) {
+                    line[line_len++] = c;
+                } else {
+                    overflow = true;
+                }
+                continue;
+            }
+            line[line_len] = '\0';
+            if (line_len == 0) {
+                // Blank line: end of one event.
+                if (data_len && !overflow) {
+                    data[data_len] = '\0';
+                    sse_dispatch(&st, data);
+                } else if (overflow) {
+                    ESP_LOGW(TAG, "dropped an oversized '%s' event", st.event);
+                }
+                data_len = 0;
+                st.event[0] = '\0';
+                overflow = false;
+            } else if (!strncmp(line, "event:", 6)) {
+                snprintf(st.event, sizeof(st.event), "%s", line + 6 + (line[6] == ' '));
+            } else if (!strncmp(line, "data:", 5)) {
+                const char *d = line + 5 + (line[5] == ' ');
+                size_t dl = strlen(d);
+                if (data_len + dl + 1 < SSE_LINE_MAX) {
+                    if (data_len) {
+                        data[data_len++] = '\n';
+                    }
+                    memcpy(data + data_len, d, dl);
+                    data_len += dl;
+                } else {
+                    overflow = true;
+                }
+            }
+            line_len = 0;
+        }
+    }
+
+    if (st.reply_len > 0) {
+        *reply = st.reply;
+        st.reply = NULL;
+        result = BACKEND_OK;
+    } else {
+        result = st.failed || st.done ? BACKEND_ERROR : BACKEND_NETWORK;
+    }
+
+out:
+    free(st.reply);
+    free(line);
+    free(data);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return result;
+}
+
+/* ---- Thumbnails ------------------------------------------------------------------------ */
+
+static void url_encode(const char *in, char *out, size_t size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (; *in && o + 4 < size; in++) {
+        unsigned char c = *in;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || strchr("-_.~", c)) {
+            out[o++] = c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+backend_result_t backend_thumb(const char *url, int size, uint8_t *out, size_t out_len)
+{
+    const size_t want = (size_t)size * size * 3;
+    if (out_len < want) {
+        return BACKEND_ERROR;
+    }
+    char *enc = malloc(1024);
+    char *full = malloc(1280);
+    if (!enc || !full) {
+        free(enc);
+        free(full);
+        return BACKEND_ERROR;
+    }
+    url_encode(url, enc, 1024);
+    snprintf(full, 1280, "%s/chat/thumb?size=%d&url=%s", SECRET_BACKEND_URL, size, enc);
+    free(enc);
+
+    esp_http_client_config_t cfg = {
+        .url = full,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = 15000,
+        .buffer_size = 2048,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    backend_result_t result = BACKEND_NETWORK;
+    if (!client) {
+        free(full);
+        return BACKEND_ERROR;
+    }
+    esp_http_client_set_header(client, "X-API-Key", SECRET_API_KEY);
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        result = status_to_result(status);
+        if (result == BACKEND_OK && read_full(client, out, want) != (int)want) {
+            result = BACKEND_ERROR;
+        }
+        if (status != 200) {
+            ESP_LOGW(TAG, "thumb: HTTP %d for %s", status, url);
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    free(full);
     return result;
 }
 

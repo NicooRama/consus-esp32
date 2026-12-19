@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -13,6 +14,7 @@
 #include "audio.h"
 #include "settings.h"
 
+#include "ui_blocks.h"
 #include "ui_home.h"
 #include "ui_style.h"
 
@@ -32,6 +34,9 @@ static lv_obj_t *s_hint;
 static lv_obj_t *s_talk_btn;
 static lv_obj_t *s_talk_label;
 static lv_obj_t *s_reply;
+static lv_obj_t *s_blocks;      // UI blocks of the latest answer, under its text
+static char *s_reply_buf;       // answer text streamed so far (markdown)
+static size_t s_reply_len, s_reply_cap;
 static lv_obj_t *s_net_label;
 static lv_obj_t *s_vol_slider;
 static lv_obj_t *s_vol_icon;
@@ -358,12 +363,22 @@ static void build_main(void)
     // Right column: the latest answer.
     lv_obj_t *reply_card = card(s_main, 340, 66, 444, 398);
     lv_obj_set_scroll_dir(reply_card, LV_DIR_VER);
+    lv_obj_set_flex_flow(reply_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(reply_card, 14, 0);
     s_reply = label(reply_card, &font_es_20, COLOR_MUTED,
                     "Decí «Jarvis» o tocá Hablar, y pedí lo que necesites.\n\n"
                     "Por ejemplo: «¿qué me falta comprar?»");
     lv_obj_set_width(s_reply, lv_pct(100));
     lv_label_set_long_mode(s_reply, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_reply, 6, 0);
+
+    s_blocks = lv_obj_create(reply_card);
+    lv_obj_remove_style_all(s_blocks);
+    lv_obj_set_size(s_blocks, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_blocks, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_blocks, 10, 0);
+    lv_obj_remove_flag(s_blocks, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_to_index(s_blocks, 0);  // cards first, the answer's text under them
 }
 
 static void apply_voice_state(voice_state_t state)
@@ -632,6 +647,7 @@ void ui_init(void)
 
     build_main();
     build_wifi();
+    ui_blocks_init();
     s_home = ui_home_create(home_back);
     if (xTaskCreatePinnedToCoreWithCaps(scan_task, "wifi_scan", 4096, NULL, 3, &s_scan_task, tskNO_AFFINITY,
                                         MALLOC_CAP_SPIRAM) != pdPASS) {
@@ -660,6 +676,64 @@ void ui_set_reply(const char *markdown)
         lvgl_port_unlock();
     }
     free(plain);
+}
+
+void ui_reply_begin(void)
+{
+    s_reply_len = 0;
+    if (s_reply_buf) {
+        s_reply_buf[0] = '\0';
+    }
+    if (lvgl_port_lock(-1)) {
+        lv_label_set_text(s_reply, "");
+        lv_obj_set_style_text_color(s_reply, COLOR_TEXT, 0);
+        ui_blocks_render(s_blocks, NULL);
+        lv_obj_scroll_to_y(lv_obj_get_parent(s_reply), 0, LV_ANIM_OFF);
+        lvgl_port_unlock();
+    }
+}
+
+void ui_reply_append(const char *token)
+{
+    size_t n = strlen(token);
+    if (s_reply_len + n + 1 > s_reply_cap) {
+        size_t cap = (s_reply_len + n + 1) * 2;
+        char *b = heap_caps_realloc(s_reply_buf, cap, MALLOC_CAP_SPIRAM);
+        if (!b) {
+            return;
+        }
+        s_reply_buf = b;
+        s_reply_cap = cap;
+    }
+    memcpy(s_reply_buf + s_reply_len, token, n + 1);
+    s_reply_len += n;
+
+    char *plain = markdown_to_plain(s_reply_buf);
+    if (lvgl_port_lock(-1)) {
+        lv_label_set_text(s_reply, plain ? plain : s_reply_buf);
+        lvgl_port_unlock();
+    }
+    free(plain);
+}
+
+void ui_set_blocks(const cJSON *blocks)
+{
+    if (lvgl_port_lock(-1)) {
+        ui_blocks_render(s_blocks, blocks);
+        lv_obj_scroll_to_y(lv_obj_get_parent(s_blocks), 0, LV_ANIM_OFF);
+        lvgl_port_unlock();
+    }
+}
+
+void ui_set_phase(const char *text)
+{
+    if (lvgl_port_lock(-1)) {
+        if (s_voice_state == VOICE_THINKING) {
+            lv_label_set_text(s_hint, text);
+            lv_obj_set_style_text_color(s_hint, COLOR_MUTED, 0);
+        }
+        lvgl_port_unlock();
+    }
 }
 
 void ui_set_error(const char *message)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cJSON.h"
 #include "esp_err.h"
 
 typedef enum {
@@ -12,7 +13,11 @@ typedef enum {
 // UI hooks, called from the voice tasks.
 typedef struct {
     void (*on_state)(voice_state_t state);
-    void (*on_reply)(const char *text);   // the agent's answer (markdown)
+    void (*on_reply_begin)(void);           // a new answer starts streaming
+    void (*on_phase)(const char *text);     // what the agent is doing
+    void (*on_token)(const char *text);     // next piece of the answer (markdown)
+    void (*on_blocks)(const cJSON *blocks); // cards to show with the answer
+    void (*on_reply)(const char *text);   // the whole answer (markdown), once complete
     void (*on_error)(const char *message);
     void (*on_level)(int level_0_100);    // mic level while listening, for the UI meter
 } voice_callbacks_t;

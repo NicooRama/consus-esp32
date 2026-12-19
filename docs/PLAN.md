@@ -97,3 +97,14 @@ Docs: https://docs.waveshare.com/ESP32-S3-Touch-LCD-4.3C
 - LVGL usa un allocator propio en PSRAM (`main/lv_mem_psram.c`, `CONFIG_LV_USE_CUSTOM_MALLOC`) para no
   gastar RAM interna en widgets.
 - Futuro: frontend web para elegir entidades (hoy la configuración es el dashboard de HA).
+
+## UI blocks (tarjetas de las respuestas)
+
+- El firmware usa `POST /chat/stream` (SSE) en vez de `/chat`: el texto aparece mientras llega, las
+  `phase` («Revisando tu stock…») se muestran bajo el círculo, y los `ui_blocks` se dibujan debajo
+  de la respuesta. El TTS sigue siendo del texto completo, al terminar el stream.
+- Componentes (los mismos que la app Android): `card` {title, description, icon, items} y
+  `card-row` {title, description, icon}; anidables. Desconocidos se ignoran. `main/ui_blocks.c`.
+- Íconos: URLs de imágenes (https, jpg/png/webp, grandes). La placa no las baja directo: pide
+  `GET /chat/thumb?url=…&size=56|28` a consus-ai, que devuelve píxeles RGB565A8 crudos
+  (`size*size*2` color + `size*size` alfa) listos para LVGL. Se cargan en segundo plano.

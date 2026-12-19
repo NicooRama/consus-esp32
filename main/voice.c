@@ -30,7 +30,8 @@ static const char *TAG = "voice";
 #define MAX_RECORD_MS       12000
 #define END_SILENCE_MS      800    // after speech, this much silence ends the request
 #define SPEECH_MARGIN_DB    9.0f   // a frame is speech only if this much louder than the noise floor
-#define BEEP_GUARD_MS       250    // ignore the first frames: they carry our own beep
+#define BEEP_GUARD_MS       400    // ignore the first frames: our own beep and the end of "Jarvis"
+#define SPEECH_START_MS     150    // this much continuous speech before the request counts as started
 #define NO_SPEECH_GIVEUP_MS 6000   // nothing said after the wake word: give up
 #define POST_SPEAK_DELAY_MS 300    // let the speaker's tail die out before listening again
 #define MAX_RECORD_SAMPLES  (AUDIO_SAMPLE_RATE * MAX_RECORD_MS / 1000)
@@ -207,6 +208,7 @@ static int level_of(const int16_t *pcm, int n)
 static void fetch_task(void *arg)
 {
     bool speech_seen = false;
+    int speech_run_ms = 0;
     int silence_ms = 0;
     int listen_ms = 0;
     int64_t last_level_us = 0;
@@ -265,6 +267,7 @@ static void fetch_task(void *arg)
             }
             s_rec_len = 0;
             speech_seen = false;
+            speech_run_ms = 0;
             silence_ms = 0;
             listen_ms = 0;
             speech_db = noise_db + SPEECH_MARGIN_DB;
@@ -292,8 +295,13 @@ static void fetch_task(void *arg)
         // WebRTC VAD alone calls most steady background noise "speech", so also require
         // the frame to stand out from the noise floor measured before the wake word.
         bool speech = listen_ms > BEEP_GUARD_MS && res->vad_state == VAD_SPEECH && res->data_volume > speech_db;
-        if (speech) {
+        // A short blip (echo, a click) must not count as the request having started, or the
+        // pause people make after the beep would end the recording before they speak.
+        speech_run_ms = speech ? speech_run_ms + frame_ms : 0;
+        if (speech_run_ms >= SPEECH_START_MS) {
             speech_seen = true;
+        }
+        if (speech) {
             silence_ms = 0;
         } else if (speech_seen) {
             silence_ms += frame_ms;
@@ -383,6 +391,33 @@ static void player_task(void *arg)
     }
 }
 
+// Streaming callbacks: ignored once the request was cancelled (ctx is its id).
+static bool still_current(void *ctx)
+{
+    return (uint32_t)(uintptr_t)ctx == s_req_id;
+}
+
+static void stream_phase(const char *text, void *ctx)
+{
+    if (still_current(ctx) && s_cb.on_phase) {
+        s_cb.on_phase(text);
+    }
+}
+
+static void stream_token(const char *text, void *ctx)
+{
+    if (still_current(ctx) && s_cb.on_token) {
+        s_cb.on_token(text);
+    }
+}
+
+static void stream_blocks(const cJSON *blocks, void *ctx)
+{
+    if (still_current(ctx) && s_cb.on_blocks) {
+        s_cb.on_blocks(blocks);
+    }
+}
+
 static void worker_task(void *arg)
 {
     for (;;) {
@@ -397,7 +432,16 @@ static void worker_task(void *arg)
 
         char *reply = NULL;
         int64_t t0 = esp_timer_get_time();
-        backend_result_t r = backend_chat_audio(s_upload, len, &reply);
+        if (s_cb.on_reply_begin) {
+            s_cb.on_reply_begin();
+        }
+        const backend_stream_cb_t stream_cb = {
+            .on_phase = stream_phase,
+            .on_token = stream_token,
+            .on_blocks = stream_blocks,
+            .ctx = (void *)(uintptr_t)id,
+        };
+        backend_result_t r = backend_chat_stream(s_upload, len, &stream_cb, &reply);
         ESP_LOGI(TAG, "chat took %lld ms", (esp_timer_get_time() - t0) / 1000);
 
         if (id != s_req_id) {

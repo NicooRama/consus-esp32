@@ -3,6 +3,7 @@
 
 #include "lvgl.h"
 
+LV_FONT_DECLARE(font_es_16);
 LV_FONT_DECLARE(font_es_20);
 LV_FONT_DECLARE(font_es_28);
 LV_FONT_DECLARE(font_es_40);

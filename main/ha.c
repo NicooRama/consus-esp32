@@ -109,16 +109,15 @@ static bool ws_send_obj(cJSON *msg)
 // buffer are drained and reported as 0.
 static int ws_recv(int wait_ms)
 {
-    int ready = esp_transport_poll_read(s_ws, wait_ms);
-    if (ready < 0) {
-        return -1;
-    }
-    if (ready == 0) {
-        return 0;
-    }
-    int n = esp_transport_read(s_ws, s_rx, RX_BUF_SIZE - 1, IO_TIMEOUT_MS);
+    int n = esp_transport_read(s_ws, s_rx, RX_BUF_SIZE - 1, wait_ms);
     if (n < 0) {
+        ESP_LOGW(TAG, "read failed (%d)", n);
         return -1;
+    }
+    if (n == 0) {
+        // Timeout, or a control frame the transport answered. (The payload length below
+        // still describes the previous frame, so don't look at it.)
+        return 0;
     }
     ws_transport_opcodes_t op = esp_transport_ws_get_read_opcode(s_ws);
     if (op == WS_TRANSPORT_OPCODES_CLOSE) {
@@ -136,6 +135,7 @@ static int ws_recv(int wait_ms)
         char *dst = too_big ? s_rx : s_rx + got;
         int r = esp_transport_read(s_ws, dst, room < total - got ? room : total - got, IO_TIMEOUT_MS);
         if (r <= 0) {
+            ESP_LOGW(TAG, "read failed mid-message (%d, %d/%d)", r, got, total);
             return -1;
         }
         got += r;
@@ -517,25 +517,23 @@ static bool parse_url(char *host, size_t host_len, int *port)
 
 static bool authenticate(void)
 {
-    // HA greets with auth_required, then expects the token.
+    // HA greets with auth_required and then expects the token. The greeting often arrives in
+    // the same packet as the handshake and stays in the ws transport's internal buffer, which
+    // the socket poll inside esp_transport_read doesn't see: waiting for it can hang until HA
+    // drops us (10 s without auth). So send the token right away and skip the greeting.
     int n;
-    do {
-        n = ws_recv(IO_TIMEOUT_MS);
-    } while (n == 0);
-    if (n < 0 || !strstr(s_rx, "auth_required")) {
-        set_status(HA_ERROR, "Home Assistant no respondió");
-        return false;
-    }
     cJSON *auth = cJSON_CreateObject();
     cJSON_AddStringToObject(auth, "type", "auth");
     cJSON_AddStringToObject(auth, "access_token", SECRET_HA_TOKEN);
     if (!ws_send_obj(auth)) {
         return false;
     }
+    int64_t end = esp_timer_get_time() + 10LL * 1000 * 1000;
     do {
-        n = ws_recv(IO_TIMEOUT_MS);
-    } while (n == 0);
-    if (n < 0) {
+        n = ws_recv(1000);
+    } while ((n == 0 || strstr(s_rx, "auth_required")) && n >= 0 && esp_timer_get_time() < end);
+    if (n <= 0) {
+        set_status(HA_ERROR, "Home Assistant no respondió");
         return false;
     }
     if (!strstr(s_rx, "\"auth_ok\"")) {
@@ -619,6 +617,7 @@ static void run_session(void)
         set_status(HA_ERROR, "No me pude conectar a Home Assistant");
         goto out;
     }
+    s_rx[0] = '\0';
     if (!authenticate() || !load_dashboard() || !subscribe()) {
         goto out;
     }

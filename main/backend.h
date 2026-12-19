@@ -16,6 +16,23 @@ typedef enum {
 // heap-allocated string the caller frees.
 backend_result_t backend_chat_audio(const int16_t *pcm, size_t samples, char **reply);
 
+// Same upload to POST /chat/stream, reading the server-sent events as they arrive:
+// "phase" (what the agent is doing), "token" (answer text), "ui_blocks" (cards to show),
+// "error", "done". Callbacks run on the calling task; any may be NULL. On BACKEND_OK,
+// *reply is the whole answer text (heap, caller frees).
+typedef struct cJSON cJSON;
+typedef struct {
+    void (*on_phase)(const char *text, void *ctx);
+    void (*on_token)(const char *text, void *ctx);
+    void (*on_blocks)(const cJSON *blocks, void *ctx);  // array; valid only during the call
+    void *ctx;
+} backend_stream_cb_t;
+backend_result_t backend_chat_stream(const int16_t *pcm, size_t samples, const backend_stream_cb_t *cb,
+                                     char **reply);
+
+// Raw RGB565A8 thumbnail of an image URL (GET /chat/thumb), size*size*3 bytes into out.
+backend_result_t backend_thumb(const char *url, int size, uint8_t *out, size_t out_len);
+
 // Receives mono 16 kHz PCM from POST /chat/tts, chunk by chunk, as it downloads.
 // The callback returns false to stop early.
 typedef bool (*backend_pcm_cb_t)(const int16_t *samples, size_t count, void *ctx);

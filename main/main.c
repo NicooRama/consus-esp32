@@ -71,6 +71,10 @@ void app_main(void)
 
     const voice_callbacks_t callbacks = {
         .on_state = on_voice_state,
+        .on_reply_begin = ui_reply_begin,
+        .on_phase = ui_set_phase,
+        .on_token = ui_reply_append,
+        .on_blocks = ui_set_blocks,
         .on_reply = ui_set_reply,
         .on_error = ui_set_error,
         .on_level = ui_set_level,
