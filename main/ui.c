@@ -13,21 +13,8 @@
 #include "audio.h"
 #include "settings.h"
 
-LV_FONT_DECLARE(font_es_20);
-LV_FONT_DECLARE(font_es_28);
-LV_FONT_DECLARE(font_es_40);
-
-#define COLOR_BG      lv_color_hex(0x0E1116)
-#define COLOR_CARD    lv_color_hex(0x171C24)
-#define COLOR_BORDER  lv_color_hex(0x262E3B)
-#define COLOR_TEXT    lv_color_hex(0xE6EAF0)
-#define COLOR_MUTED   lv_color_hex(0x8B95A5)
-#define COLOR_IDLE    lv_color_hex(0x334155)
-#define COLOR_LISTEN  lv_color_hex(0x22C55E)
-#define COLOR_THINK   lv_color_hex(0xF59E0B)
-#define COLOR_SPEAK   lv_color_hex(0x3B82F6)
-#define COLOR_ERROR   lv_color_hex(0xF87171)
-#define COLOR_OK      lv_color_hex(0x4ADE80)
+#include "ui_home.h"
+#include "ui_style.h"
 
 #define ORB_SIZE   180
 #define MAX_APS    20
@@ -36,6 +23,7 @@ static const char *TAG = "ui";
 
 // Main screen
 static lv_obj_t *s_main;
+static lv_obj_t *s_home;  // Home Assistant tiles (ui_home.c)
 static lv_obj_t *s_orb;
 static lv_obj_t *s_orb_icon;
 static lv_obj_t *s_spinner;
@@ -160,6 +148,16 @@ static void talk_clicked(lv_event_t *e)
 }
 
 static void open_wifi(lv_event_t *e);
+
+static void open_home(lv_event_t *e)
+{
+    lv_screen_load_anim(s_home, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
+}
+
+static void home_back(void)
+{
+    lv_screen_load_anim(s_main, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
+}
 
 #define VOLUME_STEP 10
 
@@ -291,6 +289,15 @@ static void build_main(void)
     lv_obj_set_style_pad_column(hdr, 4, 0);
     lv_obj_align(hdr, LV_ALIGN_TOP_RIGHT, -12, 8);
 
+    lv_obj_t *home_btn = lv_button_create(hdr);
+    lv_obj_set_style_bg_opa(home_btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(home_btn, 0, 0);
+    char home_glyph[5] = "";
+    ui_mdi_glyph("home", home_glyph);
+    lv_obj_t *home_icon = label(home_btn, &font_mdi_24, COLOR_MUTED, home_glyph);
+    lv_obj_center(home_icon);
+    lv_obj_add_event_cb(home_btn, open_home, LV_EVENT_CLICKED, NULL);
+
     lv_obj_t *vol_btn = lv_button_create(hdr);
     lv_obj_set_style_bg_opa(vol_btn, LV_OPA_TRANSP, 0);
     lv_obj_set_style_shadow_width(vol_btn, 0, 0);
@@ -374,6 +381,10 @@ static void apply_voice_state(voice_state_t state)
     const lv_color_t colors[] = { COLOR_IDLE, COLOR_LISTEN, COLOR_THINK, COLOR_SPEAK };
 
     s_voice_state = state;
+    // "Jarvis" from the Casa screen: come back so the listening state and the answer show.
+    if (state != VOICE_IDLE && lv_screen_active() == s_home) {
+        home_back();
+    }
     lv_obj_set_style_bg_color(s_orb, colors[state], 0);
     lv_obj_set_style_shadow_color(s_orb, colors[state], 0);
     lv_obj_set_style_shadow_spread(s_orb, state == VOICE_IDLE ? 0 : 6, 0);
@@ -621,6 +632,7 @@ void ui_init(void)
 
     build_main();
     build_wifi();
+    s_home = ui_home_create(home_back);
     if (xTaskCreatePinnedToCoreWithCaps(scan_task, "wifi_scan", 4096, NULL, 3, &s_scan_task, tskNO_AFFINITY,
                                         MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(TAG, "could not create the scan task");

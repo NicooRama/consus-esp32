@@ -16,6 +16,9 @@ pantalla y la lee en voz alta.
 5. **`POST /chat/tts`** → WAV 16 kHz que se reproduce desde un buffer en PSRAM, así los
    cortes de WiFi no se escuchan.
 
+Además, la pantalla **Casa** muestra las entidades del dashboard «Main Dashboard» de Home
+Assistant (luces, enchufes, escenas, scripts, aspiradora, sensores) con estado en tiempo real.
+
 Se puede cancelar en cualquier momento (también mientras «piensa»). El volumen y la red WiFi
 se configuran desde la pantalla y quedan guardados en NVS.
 
@@ -29,6 +32,7 @@ se configuran desde la pantalla y quedan guardados en NVS.
 | `main/backend.c` | Cliente HTTP de `/chat` (multipart) y `/chat/tts` (WAV en streaming) |
 | `main/net.c` | WiFi STA con reconexión y escaneo |
 | `main/ui.c` | Pantallas LVGL: principal (estado, respuesta, volumen) y WiFi |
+| `main/ha.c`, `main/ui_home.c` | Panel de Home Assistant: espeja un dashboard de Lovelace con estados en vivo |
 | `main/settings.c` | NVS: WiFi, volumen, id de sesión |
 | `main/fonts/` | Montserrat con Latin-1 + símbolos (generadas con `lv_font_conv`) |
 | `components/` | Drivers de Waveshare (LCD RGB, GT911, CH422G, codecs) |
@@ -39,7 +43,7 @@ se configuran desde la pantalla y quedan guardados en NVS.
 Requiere **ESP-IDF v5.5**.
 
 ```powershell
-copy main\secrets.example.h main\secrets.h   # completar WiFi, URL de consus-ai y API key
+copy main\secrets.example.h main\secrets.h   # WiFi, consus-ai (URL + API key), Home Assistant (URL + token)
 idf.py build
 idf.py -p COM22 flash monitor                 # el primer flash también graba los modelos de voz
 ```

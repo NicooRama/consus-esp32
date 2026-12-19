@@ -9,3 +9,7 @@
 // Base de la API de consus-ai, sin barra final.
 #define SECRET_BACKEND_URL  "http://192.168.1.38:8010/consus-ai/api"
 #define SECRET_API_KEY      "api-key-de-consus-ai"
+
+// Home Assistant (panel táctil). Token: perfil de HA → Seguridad → Tokens de acceso de larga duración.
+#define SECRET_HA_URL       "http://192.168.1.38:8124"
+#define SECRET_HA_TOKEN     "long-lived-access-token"

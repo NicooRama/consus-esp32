@@ -6,7 +6,9 @@
 #include "audio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "cJSON.h"
 #include "gt911.h"
+#include "ha.h"
 #include "i2c.h"
 #include "io_extension.h"
 #include "lvgl_port.h"
@@ -14,6 +16,7 @@
 #include "rgb_lcd_port.h"
 #include "settings.h"
 #include "ui.h"
+#include "ui_home.h"
 #include "voice.h"
 
 static const char *TAG = "main";
@@ -31,10 +34,21 @@ static void on_voice_state(voice_state_t state)
     ui_set_voice_state(state);
 }
 
+// Internal RAM is scarce: keep parsed JSON (backend replies, HA messages) in PSRAM.
+static void *json_malloc(size_t size)
+{
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+}
+
 void app_main(void)
 {
+    cJSON_Hooks hooks = {.malloc_fn = json_malloc, .free_fn = free};
+    cJSON_InitHooks(&hooks);
+
     ESP_ERROR_CHECK(settings_init());
     ESP_LOGI(TAG, "session id: %s", settings_session_id());
+
+    ESP_ERROR_CHECK(ha_init());
 
     // Display and touch first, so the user sees something while the rest starts.
     DEV_I2C_Init();
@@ -68,4 +82,15 @@ void app_main(void)
     }
 
     log_ram("voice");
+
+    const ha_callbacks_t ha_cb = {
+        .on_layout = ui_home_on_layout,
+        .on_item = ui_home_on_item,
+        .on_status = ui_home_on_status,
+    };
+    err = ha_start(&ha_cb);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "home assistant client failed: %s", esp_err_to_name(err));
+    }
+    log_ram("ha");
 }

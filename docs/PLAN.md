@@ -77,3 +77,23 @@ Docs: https://docs.waveshare.com/ESP32-S3-Touch-LCD-4.3C
 1. Cargar la **demo de fábrica de Waveshare** (wiki) y confirmar que mics y parlante funcionan.
 2. Ubicar la **app de reloj** (no estaba en Downloads) y documentar su API → primera tool.
 3. Decidir por dónde empezar: backend de voz o firmware.
+
+## Panel de Home Assistant (pantalla «Casa»)
+
+- Botón con ícono de casa en el encabezado → pantalla «Casa». Decir «Jarvis» ahí vuelve a la pantalla de Consus.
+- `main/ha.c`: cliente WebSocket propio (sobre `esp_transport_ws`, stack en PSRAM) contra `SECRET_HA_URL`
+  con `SECRET_HA_TOKEN` (long-lived token, sólo en `secrets.h`).
+  1. `lovelace/config` del dashboard `HA_DASHBOARD` (`main-dashboard`) → lista de encabezados y entidades.
+     Entiende vistas «sections» (tile, button, heading) y masonry (entities, tile). Se omiten image/camera/media_player.
+  2. `subscribe_entities` con esas entidades → estados en vivo.
+  3. `call_service` para las acciones. Reconecta solo cada 5 s.
+- **Qué se muestra se edita en HA**, en el dashboard: no hace falta reflashear (se relee al reconectar o reiniciar).
+- `main/ui_home.c`: tiles 182×104. Luz: toque = toggle, mantener = brillo. Switch/fan: toggle.
+  Escena/script/button: ejecutar. Aspiradora: popup con Limpiar / Pausar / A la base. Sensores: sólo lectura.
+- Íconos: `mdi:*` de la card o del atributo `icon`, si no por dominio/device_class. Sólo están los de
+  `main/mdi_icons.h` (fuentes `font_mdi_24/36`). Para agregar íconos: sumar el nombre a la lista, regenerar
+  `mdi_icons.h` desde `@mdi/font` (`materialdesignicons.css`) y las fuentes con
+  `npx lv_font_conv --font materialdesignicons-webfont.ttf -r <codepoints> --size 24|36 --bpp 4 --format lvgl`.
+- LVGL usa un allocator propio en PSRAM (`main/lv_mem_psram.c`, `CONFIG_LV_USE_CUSTOM_MALLOC`) para no
+  gastar RAM interna en widgets.
+- Futuro: frontend web para elegir entidades (hoy la configuración es el dashboard de HA).
