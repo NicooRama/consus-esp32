@@ -1,0 +1,4 @@
+idf_component_register(SRCS "speaker_microphone.c"
+                        INCLUDE_DIRS "."
+                        REQUIRES esp_driver_i2s gpio i2c io_extension esp_codec_dev
+                    )
