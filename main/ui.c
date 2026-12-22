@@ -11,8 +11,10 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "lvgl_port.h"
+#include "io_extension.h"
 #include "audio.h"
 #include "settings.h"
+#include "health.h"
 
 #include "ui_blocks.h"
 #include "ui_home.h"
@@ -38,6 +40,9 @@ static lv_obj_t *s_blocks;      // UI blocks of the latest answer, under its tex
 static char *s_reply_buf;       // answer text streamed so far (markdown)
 static size_t s_reply_len, s_reply_cap;
 static lv_obj_t *s_net_label;
+static lv_obj_t *s_health_dot;    // consus-ai /health, next to the title
+static char s_health_detail[160];
+static backend_health_t s_health = BACKEND_HEALTH_UNKNOWN;
 static lv_obj_t *s_vol_slider;
 static lv_obj_t *s_vol_icon;
 
@@ -159,6 +164,25 @@ static void open_home(lv_event_t *e)
     lv_screen_load_anim(s_home, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
 }
 
+// Tapping the health pill re-checks now and, while idle, explains what's wrong in the hint.
+static void health_clicked(lv_event_t *e)
+{
+    health_check_now();
+    if (s_voice_state != VOICE_IDLE) {
+        return;
+    }
+    if (s_health == BACKEND_HEALTH_OK && !s_health_detail[0]) {
+        lv_label_set_text(s_hint, "consus-ai funciona bien");
+        lv_obj_set_style_text_color(s_hint, COLOR_OK, 0);
+    } else if (s_health == BACKEND_HEALTH_UNKNOWN) {
+        lv_label_set_text(s_hint, "Verificando consus-ai…");
+        lv_obj_set_style_text_color(s_hint, COLOR_MUTED, 0);
+    } else {
+        lv_label_set_text_fmt(s_hint, "consus-ai: %s", s_health_detail);
+        lv_obj_set_style_text_color(s_hint, s_health == BACKEND_HEALTH_DOWN ? COLOR_ERROR : COLOR_THINK, 0);
+    }
+}
+
 static void home_back(void)
 {
     lv_screen_load_anim(s_main, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
@@ -212,7 +236,66 @@ static void volume_close(lv_event_t *e)
     }
 }
 
-static lv_obj_t *icon_button(lv_obj_t *parent, const char *symbol, int step)
+#define WAKE_STEP 5
+#define BRIGHT_STEP 10
+
+static lv_obj_t *s_bright_slider;
+static lv_obj_t *s_bright_value;
+
+void ui_apply_brightness(int b)
+{
+    b = b < SETTINGS_BRIGHT_MIN ? SETTINGS_BRIGHT_MIN : b > 100 ? 100 : b;
+    IO_EXTENSION_Pwm_Output((uint8_t)(100 - b));
+}
+
+static void bright_apply(int b, bool save)
+{
+    ui_apply_brightness(b);
+    lv_label_set_text_fmt(s_bright_value, "%d%%", b);
+    if (save) {
+        settings_set_brightness(b);
+    }
+}
+
+static void bright_changed(lv_event_t *e)
+{
+    bright_apply(lv_slider_get_value(s_bright_slider), lv_event_get_code(e) == LV_EVENT_RELEASED);
+}
+
+static void bright_step(lv_event_t *e)
+{
+    int b = lv_slider_get_value(s_bright_slider) + (int)(intptr_t)lv_event_get_user_data(e);
+    b = b < SETTINGS_BRIGHT_MIN ? SETTINGS_BRIGHT_MIN : b > 100 ? 100 : b;
+    lv_slider_set_value(s_bright_slider, b, LV_ANIM_ON);
+    bright_apply(b, true);
+}
+
+static lv_obj_t *s_wake_slider;
+static lv_obj_t *s_wake_value;
+
+static void wake_apply(int t, bool save)
+{
+    voice_set_wake_threshold(t);
+    lv_label_set_text_fmt(s_wake_value, "%d.%02d", t / 100, t % 100);
+    if (save) {
+        settings_set_wake_threshold(t);
+    }
+}
+
+static void wake_changed(lv_event_t *e)
+{
+    wake_apply(lv_slider_get_value(s_wake_slider), lv_event_get_code(e) == LV_EVENT_RELEASED);
+}
+
+static void wake_step(lv_event_t *e)
+{
+    int t = lv_slider_get_value(s_wake_slider) + (int)(intptr_t)lv_event_get_user_data(e);
+    t = t < SETTINGS_WAKE_MIN ? SETTINGS_WAKE_MIN : t > SETTINGS_WAKE_MAX ? SETTINGS_WAKE_MAX : t;
+    lv_slider_set_value(s_wake_slider, t, LV_ANIM_ON);
+    wake_apply(t, true);
+}
+
+static lv_obj_t *icon_button(lv_obj_t *parent, const char *symbol, lv_event_cb_t cb, int step)
 {
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_size(b, 64, 56);
@@ -223,11 +306,44 @@ static lv_obj_t *icon_button(lv_obj_t *parent, const char *symbol, int step)
     lv_obj_set_style_radius(b, 12, 0);
     lv_obj_t *l = label(b, &font_es_28, COLOR_TEXT, symbol);
     lv_obj_center(l);
-    lv_obj_add_event_cb(b, volume_step, LV_EVENT_CLICKED, (void *)(intptr_t)step);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)(intptr_t)step);
     return b;
 }
 
-// Popup under the header: icon + percentage on top, [-] ====slider==== [+] below.
+// [-] ====slider==== [+] row at y inside the popup.
+static lv_obj_t *slider_row(lv_obj_t *pop, int y, lv_event_cb_t step_cb, int step, lv_event_cb_t changed_cb,
+                            int min, int max, lv_color_t color)
+{
+    lv_obj_t *minus = icon_button(pop, LV_SYMBOL_MINUS, step_cb, -step);
+    lv_obj_align(minus, LV_ALIGN_TOP_LEFT, 0, y);
+    lv_obj_t *plus = icon_button(pop, LV_SYMBOL_PLUS, step_cb, step);
+    lv_obj_align(plus, LV_ALIGN_TOP_RIGHT, 0, y);
+
+    lv_obj_t *sl = lv_slider_create(pop);
+    lv_obj_set_size(sl, 230, 14);
+    lv_obj_align(sl, LV_ALIGN_TOP_MID, 0, y + 21);
+    lv_obj_set_ext_click_area(sl, 24);  // easier to grab with a finger
+    lv_slider_set_range(sl, min, max);
+    lv_obj_set_style_bg_color(sl, COLOR_BORDER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, color, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, COLOR_TEXT, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, 6, LV_PART_KNOB);
+    lv_obj_add_event_cb(sl, changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(sl, changed_cb, LV_EVENT_RELEASED, NULL);
+    return sl;
+}
+
+static void separator(lv_obj_t *pop, int y)
+{
+    lv_obj_t *sep = lv_obj_create(pop);
+    lv_obj_remove_style_all(sep);
+    lv_obj_set_size(sep, LV_PCT(100), 1);
+    lv_obj_set_style_bg_color(sep, COLOR_BORDER, 0);
+    lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
+    lv_obj_align(sep, LV_ALIGN_TOP_LEFT, 0, y);
+}
+
+// Popup under the header: volume, screen brightness and the "Jarvis" wake-word threshold.
 static void build_volume_popup(void)
 {
     s_vol_overlay = lv_obj_create(lv_layer_top());
@@ -238,39 +354,58 @@ static void build_volume_popup(void)
     lv_obj_add_flag(s_vol_overlay, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(s_vol_overlay, volume_close, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *pop = card(s_vol_overlay, 0, 0, 440, 150);
+    lv_obj_t *pop = card(s_vol_overlay, 0, 0, 440, 410);
     lv_obj_align(pop, LV_ALIGN_TOP_RIGHT, -12, 62);
     lv_obj_remove_flag(pop, LV_OBJ_FLAG_SCROLLABLE);
 
+    // Volume
     s_vol_icon = label(pop, &font_es_20, COLOR_MUTED, "");
     lv_obj_align(s_vol_icon, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_t *title = label(pop, &font_es_20, COLOR_MUTED, "Volumen");
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 34, 0);
     s_vol_value = label(pop, &font_es_20, COLOR_TEXT, "");
     lv_obj_align(s_vol_value, LV_ALIGN_TOP_RIGHT, 0, 0);
+    s_vol_slider = slider_row(pop, 34, volume_step, VOLUME_STEP, volume_changed, 0, 100, COLOR_SPEAK);
 
-    lv_obj_t *minus = icon_button(pop, LV_SYMBOL_MINUS, -VOLUME_STEP);
-    lv_obj_align(minus, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_t *plus = icon_button(pop, LV_SYMBOL_PLUS, VOLUME_STEP);
-    lv_obj_align(plus, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    separator(pop, 106);
 
-    s_vol_slider = lv_slider_create(pop);
-    lv_obj_set_size(s_vol_slider, 230, 14);
-    lv_obj_align(s_vol_slider, LV_ALIGN_BOTTOM_MID, 0, -21);
-    lv_obj_set_ext_click_area(s_vol_slider, 24);  // easier to grab with a finger
-    lv_slider_set_range(s_vol_slider, 0, 100);
-    lv_obj_set_style_bg_color(s_vol_slider, COLOR_BORDER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_vol_slider, COLOR_SPEAK, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(s_vol_slider, COLOR_TEXT, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(s_vol_slider, 6, LV_PART_KNOB);
-    lv_obj_add_event_cb(s_vol_slider, volume_changed, LV_EVENT_VALUE_CHANGED, NULL);
-    lv_obj_add_event_cb(s_vol_slider, volume_changed, LV_EVENT_RELEASED, NULL);
+    // Screen brightness
+    char sun[5] = "";
+    ui_mdi_glyph("brightness-6", sun);
+    lv_obj_t *bicon = label(pop, &font_mdi_24, COLOR_MUTED, sun);
+    lv_obj_align(bicon, LV_ALIGN_TOP_LEFT, 0, 120);
+    lv_obj_t *btitle = label(pop, &font_es_20, COLOR_MUTED, "Brillo");
+    lv_obj_align(btitle, LV_ALIGN_TOP_LEFT, 34, 122);
+    s_bright_value = label(pop, &font_es_20, COLOR_TEXT, "");
+    lv_obj_align(s_bright_value, LV_ALIGN_TOP_RIGHT, 0, 122);
+    s_bright_slider = slider_row(pop, 156, bright_step, BRIGHT_STEP, bright_changed, SETTINGS_BRIGHT_MIN, 100,
+                                 COLOR_LIGHT_ON);
+
+    separator(pop, 228);
+
+    // Wake-word threshold
+    lv_obj_t *wtitle = label(pop, &font_es_20, COLOR_MUTED, "Umbral \"Jarvis\"");
+    lv_obj_align(wtitle, LV_ALIGN_TOP_LEFT, 0, 244);
+    s_wake_value = label(pop, &font_es_20, COLOR_TEXT, "");
+    lv_obj_align(s_wake_value, LV_ALIGN_TOP_RIGHT, 0, 244);
+    s_wake_slider = slider_row(pop, 278, wake_step, WAKE_STEP, wake_changed, SETTINGS_WAKE_MIN,
+                               SETTINGS_WAKE_MAX, COLOR_LISTEN);
+    lv_obj_t *hint = label(pop, &font_es_16, COLOR_MUTED, "Más alto: menos activaciones falsas");
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 344);
 
     int v = settings_get_volume();
     lv_slider_set_value(s_vol_slider, v, LV_ANIM_OFF);
     lv_label_set_text(s_vol_icon, volume_symbol(v));
     lv_label_set_text(s_vol_btn_icon, volume_symbol(v));
     lv_label_set_text_fmt(s_vol_value, "%d%%", v);
+
+    int b = settings_get_brightness();
+    lv_slider_set_value(s_bright_slider, b, LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_bright_value, "%d%%", b);
+
+    int t = settings_get_wake_threshold();
+    lv_slider_set_value(s_wake_slider, t, LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_wake_value, "%d.%02d", t / 100, t % 100);
 }
 
 static void build_main(void)
@@ -314,6 +449,23 @@ static void build_main(void)
     lv_obj_set_style_shadow_width(net_btn, 0, 0);
     s_net_label = label(net_btn, &font_es_20, COLOR_MUTED, LV_SYMBOL_WIFI "  Conectando…");
     lv_obj_add_event_cb(net_btn, open_wifi, LV_EVENT_CLICKED, NULL);
+
+    // consus-ai health: a colored dot right of the title (green / amber / red). The button
+    // around it is just a bigger touch target. Created after the header row so it stays on
+    // top where they overlap.
+    lv_obj_t *health_btn = lv_button_create(s_main);
+    lv_obj_set_style_bg_opa(health_btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(health_btn, 0, 0);
+    lv_obj_set_style_pad_all(health_btn, 12, 0);
+    lv_obj_set_pos(health_btn, 134, 12);  // dot lands ~20 px right of "Consus"
+    s_health_dot = lv_obj_create(health_btn);
+    lv_obj_remove_style_all(s_health_dot);
+    lv_obj_set_size(s_health_dot, 10, 10);
+    lv_obj_set_style_radius(s_health_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_health_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_health_dot, COLOR_MUTED, 0);
+    lv_obj_remove_flag(s_health_dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(health_btn, health_clicked, LV_EVENT_CLICKED, NULL);
 
     build_volume_popup();
 
@@ -749,6 +901,23 @@ void ui_set_level(int level_0_100)
 {
     if (lvgl_port_lock(-1)) {
         lv_obj_set_style_shadow_spread(s_orb, 4 + level_0_100 / 3, 0);
+        lvgl_port_unlock();
+    }
+}
+
+void ui_set_health(backend_health_t health, const char *detail)
+{
+    lv_color_t color;
+    switch (health) {
+    case BACKEND_HEALTH_OK: color = COLOR_OK; break;
+    case BACKEND_HEALTH_DEGRADED: color = COLOR_THINK; break;
+    case BACKEND_HEALTH_DOWN: color = COLOR_ERROR; break;
+    default: color = COLOR_MUTED; break;
+    }
+    if (lvgl_port_lock(-1)) {
+        s_health = health;
+        snprintf(s_health_detail, sizeof(s_health_detail), "%s", detail ? detail : "");
+        lv_obj_set_style_bg_color(s_health_dot, color, 0);
         lvgl_port_unlock();
     }
 }

@@ -29,3 +29,6 @@ void voice_start_listening(void);
 
 // Interrupts listening or speaking and goes back to waiting for the wake word.
 void voice_cancel(void);
+
+// Wake-word threshold in hundredths (40-95). Applied by the audio task on its next frame.
+void voice_set_wake_threshold(int threshold);

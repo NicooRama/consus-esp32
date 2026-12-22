@@ -26,7 +26,7 @@ static const char *TAG = "ha";
 #define PING_EVERY_US    (30LL * 1000 * 1000)
 #define RETRY_MS         5000
 
-enum { ID_CONFIG = 1, ID_SUBSCRIBE = 2, ID_FIRST_CALL = 100 };
+enum { ID_CONFIG = 1, ID_SUBSCRIBE = 2, ID_LOVELACE = 3, ID_FIRST_CALL = 100 };
 
 typedef struct {
     int index;
@@ -596,11 +596,27 @@ static bool subscribe(void)
         }
     }
     ha_unlock();
-    return ws_send_obj(req);
+    if (!ws_send_obj(req)) {
+        return false;
+    }
+    // Dashboard edits fire "lovelace_updated"; on it we reconnect to pick up the new layout.
+    char ev[96];
+    snprintf(ev, sizeof(ev), "{\"id\":%d,\"type\":\"subscribe_events\",\"event_type\":\"lovelace_updated\"}",
+             ID_LOVELACE);
+    return ws_send(ev);
 }
 
-static void run_session(void)
+// True when a lovelace_updated event is about our dashboard (no url_path means the default one).
+static bool is_our_dashboard_update(const cJSON *event)
 {
+    const char *url = str_of(cJSON_GetObjectItem(event, "data"), "url_path");
+    return url ? !strcmp(url, HA_DASHBOARD) : !strcmp(HA_DASHBOARD, "lovelace");
+}
+
+// Returns true when the session ended because the dashboard changed (reload right away).
+static bool run_session(void)
+{
+    bool reload = false;
     char host[64];
     int port;
     if (!parse_url(host, sizeof(host), &port)) {
@@ -622,6 +638,7 @@ static void run_session(void)
         goto out;
     }
     set_status(HA_CONNECTED, NULL);
+
 
     int64_t last_ping = esp_timer_get_time();
     xQueueReset(s_cmds);
@@ -653,17 +670,27 @@ static void run_session(void)
         const cJSON *id = cJSON_GetObjectItem(msg, "id");
         if (type && !strcmp(type, "event") && cJSON_IsNumber(id) && id->valueint == ID_SUBSCRIBE) {
             handle_entities_event(cJSON_GetObjectItem(msg, "event"));
+        } else if (type && !strcmp(type, "event") && cJSON_IsNumber(id) && id->valueint == ID_LOVELACE &&
+                   is_our_dashboard_update(cJSON_GetObjectItem(msg, "event"))) {
+            ESP_LOGI(TAG, "dashboard changed, reloading");
+            reload = true;
         } else if (type && !strcmp(type, "result") && !cJSON_IsTrue(cJSON_GetObjectItem(msg, "success"))) {
             ESP_LOGW(TAG, "request %d failed: %.200s", cJSON_IsNumber(id) ? id->valueint : -1, s_rx);
         }
         cJSON_Delete(msg);
+        if (reload) {
+            break;
+        }
     }
-    set_status(HA_ERROR, "Se cortó la conexión con Home Assistant");
+    if (!reload) {
+        set_status(HA_ERROR, "Se cortó la conexión con Home Assistant");
+    }
 
 out:
     esp_transport_close(s_ws);
     esp_transport_destroy(s_ws);  // also destroys the parent tcp transport
     s_ws = NULL;
+    return reload;
 }
 
 static void ha_task(void *arg)
@@ -675,8 +702,9 @@ static void ha_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
         }
-        run_session();
-        vTaskDelay(pdMS_TO_TICKS(RETRY_MS));
+        if (!run_session()) {
+            vTaskDelay(pdMS_TO_TICKS(RETRY_MS));
+        }
     }
 }
 

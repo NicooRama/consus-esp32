@@ -3,7 +3,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/secrets.h")
 endif()
 
 idf_component_register(
-    SRCS "main.c" "settings.c" "audio.c" "net.c" "backend.c" "voice.c" "ui.c" "ui_home.c" "ui_blocks.c" "ha.c" "lv_mem_psram.c"
+    SRCS "main.c" "settings.c" "audio.c" "net.c" "backend.c" "health.c" "voice.c" "ui.c" "ui_home.c" "ui_blocks.c" "ha.c" "lv_mem_psram.c"
          "fonts/font_es_16.c" "fonts/font_es_20.c" "fonts/font_es_28.c" "fonts/font_es_40.c"
          "fonts/font_mdi_24.c" "fonts/font_mdi_36.c"
     INCLUDE_DIRS "."

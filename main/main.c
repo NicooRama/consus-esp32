@@ -9,6 +9,7 @@
 #include "cJSON.h"
 #include "gt911.h"
 #include "ha.h"
+#include "health.h"
 #include "i2c.h"
 #include "io_extension.h"
 #include "lvgl_port.h"
@@ -32,6 +33,13 @@ static void log_ram(const char *stage)
 static void on_voice_state(voice_state_t state)
 {
     ui_set_voice_state(state);
+}
+
+// A failed request is a good moment to re-check consus-ai, so the health pill updates now.
+static void on_voice_error(const char *message)
+{
+    ui_set_error(message);
+    health_check_now();
 }
 
 // Internal RAM is scarce: keep parsed JSON (backend replies, HA messages) in PSRAM.
@@ -62,6 +70,7 @@ void app_main(void)
         lvgl_port_unlock();
     }
     waveshare_rgb_lcd_bl_on();
+    ui_apply_brightness(settings_get_brightness());
     log_ram("ui");
 
     ESP_ERROR_CHECK(audio_init());
@@ -76,7 +85,7 @@ void app_main(void)
         .on_token = ui_reply_append,
         .on_blocks = ui_set_blocks,
         .on_reply = ui_set_reply,
-        .on_error = ui_set_error,
+        .on_error = on_voice_error,
         .on_level = ui_set_level,
     };
     esp_err_t err = voice_init(&callbacks);
@@ -97,4 +106,9 @@ void app_main(void)
         ESP_LOGE(TAG, "home assistant client failed: %s", esp_err_to_name(err));
     }
     log_ram("ha");
+
+    err = health_start(ui_set_health);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "health monitor failed: %s", esp_err_to_name(err));
+    }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cJSON.h"
+#include "backend.h"
 #include "net.h"
 #include "voice.h"
 
@@ -19,3 +20,8 @@ void ui_set_phase(const char *text);
 void ui_set_error(const char *message);
 void ui_set_level(int level_0_100);
 void ui_set_net(net_state_t state, const char *ssid, const char *detail);
+// consus-ai health dot next to the title (green / amber / red); tap it for the reason.
+void ui_set_health(backend_health_t health, const char *detail);
+
+// Backlight 10-100 % through the IO expander's PWM (its duty is inverted: 0 = full brightness).
+void ui_apply_brightness(int brightness);

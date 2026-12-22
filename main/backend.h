@@ -38,4 +38,15 @@ backend_result_t backend_thumb(const char *url, int size, uint8_t *out, size_t o
 typedef bool (*backend_pcm_cb_t)(const int16_t *samples, size_t count, void *ctx);
 backend_result_t backend_tts(const char *text, backend_pcm_cb_t cb, void *ctx);
 
+// GET /health. consus-ai answers {"status": "ok"|"degraded", "checks": {...}} (checks only with
+// a valid key). No connection, a timeout or a non-200 counts as down. `detail` gets a short
+// reason when not healthy ("" when healthy).
+typedef enum {
+    BACKEND_HEALTH_UNKNOWN = 0,  // not checked yet
+    BACKEND_HEALTH_OK,
+    BACKEND_HEALTH_DEGRADED,
+    BACKEND_HEALTH_DOWN,
+} backend_health_t;
+backend_health_t backend_health(char *detail, size_t detail_len);
+
 const char *backend_result_text(backend_result_t r);

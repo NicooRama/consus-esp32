@@ -504,6 +504,117 @@ done:
     return result;
 }
 
+/* ---- Health ---------------------------------------------------------------------------- */
+
+#define HEALTH_TIMEOUT_MS 10000  // /health pings every MCP server, give it a moment
+#define HEALTH_MAX_BYTES  2048
+
+static void detail_add(char *detail, size_t len, const char *text)
+{
+    size_t used = strlen(detail);
+    snprintf(detail + used, len - used, "%s%s", used ? ", " : "", text);
+}
+
+// Names what's failing from the "checks" object (only there when our key is valid).
+static void health_reasons(const cJSON *checks, char *detail, size_t len)
+{
+    if (cJSON_IsFalse(cJSON_GetObjectItem(checks, "agent_loaded"))) {
+        detail_add(detail, len, "agente sin cargar");
+    }
+    if (cJSON_IsFalse(cJSON_GetObjectItem(checks, "openai_api_key_configured"))) {
+        detail_add(detail, len, "falta key de OpenAI");
+    }
+    if (cJSON_IsFalse(cJSON_GetObjectItem(checks, "server_api_key_configured"))) {
+        detail_add(detail, len, "falta API key del server");
+    }
+    const cJSON *mcp = cJSON_GetObjectItem(checks, "mcp_servers");
+    if (cJSON_IsString(mcp)) {
+        detail_add(detail, len, "sin MCPs configurados");
+    } else if (cJSON_IsObject(mcp)) {
+        const cJSON *s;
+        cJSON_ArrayForEach(s, mcp)
+        {
+            if (cJSON_IsString(s) && strcmp(s->valuestring, "alive")) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "MCP %s caído", s->string);
+                detail_add(detail, len, buf);
+            }
+        }
+    }
+    // Optional services: they don't make it degraded, but worth naming if down.
+    const char *optional[] = {"redis_cache", "mongo"};
+    for (int i = 0; i < 2; i++) {
+        const cJSON *s = cJSON_GetObjectItem(checks, optional[i]);
+        if (cJSON_IsString(s) && !strcmp(s->valuestring, "unreachable")) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s caído", i == 0 ? "Redis" : "Mongo");
+            detail_add(detail, len, buf);
+        }
+    }
+}
+
+backend_health_t backend_health(char *detail, size_t detail_len)
+{
+    detail[0] = '\0';
+    char url[160];
+    snprintf(url, sizeof(url), "%s/health", SECRET_BACKEND_URL);
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = HEALTH_TIMEOUT_MS,
+        .buffer_size = 1024,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        snprintf(detail, detail_len, "Sin memoria para chequear");
+        return BACKEND_HEALTH_UNKNOWN;
+    }
+    esp_http_client_set_header(client, "X-API-Key", SECRET_API_KEY);
+
+    backend_health_t health = BACKEND_HEALTH_DOWN;
+    char *body = NULL;
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+        snprintf(detail, detail_len, "No responde");
+        goto done;
+    }
+    esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+        snprintf(detail, detail_len, "HTTP %d", status);
+        goto done;
+    }
+    body = heap_caps_calloc(1, HEALTH_MAX_BYTES + 1, MALLOC_CAP_SPIRAM);
+    if (!body) {
+        health = BACKEND_HEALTH_UNKNOWN;
+        goto done;
+    }
+    int n = read_full(client, body, HEALTH_MAX_BYTES);
+    cJSON *json = cJSON_ParseWithLength(body, n > 0 ? n : 0);
+    const cJSON *st = cJSON_GetObjectItem(json, "status");
+    if (cJSON_IsString(st) && !strcmp(st->valuestring, "ok")) {
+        health = BACKEND_HEALTH_OK;
+        health_reasons(cJSON_GetObjectItem(json, "checks"), detail, detail_len);  // optional ones only
+    } else if (cJSON_IsString(st)) {
+        health = BACKEND_HEALTH_DEGRADED;
+        health_reasons(cJSON_GetObjectItem(json, "checks"), detail, detail_len);
+        if (!detail[0]) {
+            snprintf(detail, detail_len, "Degradado");
+        }
+    } else {
+        snprintf(detail, detail_len, "Respuesta inválida");
+    }
+    cJSON_Delete(json);
+
+done:
+    if (health != BACKEND_HEALTH_OK) {
+        ESP_LOGW(TAG, "health: %d (%s)", health, detail);
+    }
+    free(body);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return health;
+}
+
 const char *backend_result_text(backend_result_t r)
 {
     switch (r) {

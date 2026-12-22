@@ -21,11 +21,11 @@
 #include "freertos/task.h"
 #include "model_path.h"
 #include "net.h"
+#include "settings.h"
 
 static const char *TAG = "voice";
 
 #define WAKE_WORD           "jarvis"
-#define WAKE_THRESHOLD      0.5f
 #define MIC_DIGITAL_GAIN    2       // ~+6 dB on top of the codec gain
 #define MAX_RECORD_MS       12000
 #define END_SILENCE_MS      800    // after speech, this much silence ends the request
@@ -44,12 +44,27 @@ static TaskHandle_t s_worker;
 static volatile voice_state_t s_state = VOICE_IDLE;
 static volatile bool s_manual_start;
 static volatile bool s_cancel;
+static volatile int s_wake_thr_pending = -1;  // set from the UI, applied in the fetch loop
 
 static int16_t *s_rec;
 static size_t s_rec_len;
 static int16_t *s_upload;          // the worker's own copy, so a new recording can't overwrite it
 static volatile uint32_t s_req_id; // current request; bumped to abandon the one in flight
 static volatile uint32_t s_pending_id; // id of the recording handed to the worker
+
+static void apply_wake_threshold(int threshold)
+{
+    if (s_afe->set_wakenet_threshold(s_afe_data, 1, threshold / 100.0f) != 1) {
+        ESP_LOGW(TAG, "could not set wake threshold %d", threshold);
+    } else {
+        ESP_LOGI(TAG, "wake threshold %.2f", threshold / 100.0f);
+    }
+}
+
+void voice_set_wake_threshold(int threshold)
+{
+    s_wake_thr_pending = threshold;
+}
 
 static void set_state(voice_state_t state)
 {
@@ -222,6 +237,10 @@ static void fetch_task(void *arg)
         afe_fetch_result_t *res = s_afe->fetch(s_afe_data);
         if (!res || res->ret_value == ESP_FAIL) {
             continue;
+        }
+        if (s_wake_thr_pending >= 0) {
+            apply_wake_threshold(s_wake_thr_pending);
+            s_wake_thr_pending = -1;
         }
         const int samples = res->data_size / sizeof(int16_t);
         const int frame_ms = samples * 1000 / AUDIO_SAMPLE_RATE;
@@ -514,11 +533,9 @@ esp_err_t voice_init(const voice_callbacks_t *cb)
     afe_config_free(cfg);
     ESP_RETURN_ON_FALSE(s_afe_data, ESP_FAIL, TAG, "AFE create failed");
     s_afe->print_pipeline(s_afe_data);
-    // Lower than the model default so non-native pronunciations ("yarvis", "llarvis") still trigger.
-    // 0.4 is the minimum the API accepts; raise it if there are false wakes.
-    if (s_afe->set_wakenet_threshold(s_afe_data, 1, WAKE_THRESHOLD) != 1) {
-        ESP_LOGW(TAG, "could not set wake threshold");
-    }
+    // Low values let non-native pronunciations ("yarvis") trigger; high values cut false wakes.
+    // Tuned from the volume popup and stored in NVS.
+    apply_wake_threshold(settings_get_wake_threshold());
     ESP_LOGI(TAG, "wake word model: %s", wn_name);
 
     s_play_sb = xStreamBufferCreateWithCaps(PLAY_BUF_BYTES, sizeof(int16_t), MALLOC_CAP_SPIRAM);

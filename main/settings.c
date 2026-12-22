@@ -105,3 +105,67 @@ esp_err_t settings_set_volume(int volume)
     nvs_close(h);
     return err;
 }
+
+static int clamp_bright(int b)
+{
+    return b < SETTINGS_BRIGHT_MIN ? SETTINGS_BRIGHT_MIN : b > 100 ? 100 : b;
+}
+
+int settings_get_brightness(void)
+{
+    nvs_handle_t h;
+    uint8_t b = 100;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "bright", &b);
+        nvs_close(h);
+    }
+    return clamp_bright(b);
+}
+
+esp_err_t settings_set_brightness(int brightness)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(h, "bright", (uint8_t)clamp_bright(brightness));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+#define DEFAULT_WAKE_THRESHOLD 50
+
+static int clamp_wake(int t)
+{
+    return t < SETTINGS_WAKE_MIN ? SETTINGS_WAKE_MIN : t > SETTINGS_WAKE_MAX ? SETTINGS_WAKE_MAX : t;
+}
+
+int settings_get_wake_threshold(void)
+{
+    nvs_handle_t h;
+    uint8_t t = DEFAULT_WAKE_THRESHOLD;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "wake_thr", &t);
+        nvs_close(h);
+    }
+    return clamp_wake(t);
+}
+
+esp_err_t settings_set_wake_threshold(int threshold)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(h, "wake_thr", (uint8_t)clamp_wake(threshold));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
