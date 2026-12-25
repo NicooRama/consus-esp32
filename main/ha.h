@@ -1,49 +1,59 @@
 #pragma once
-// Home Assistant client: reads a Lovelace dashboard over the WebSocket API, keeps the state of
-// its entities live (subscribe_entities) and calls services. The dashboard is edited in HA,
-// so changing what the panel shows needs no reflash.
+// Home client through consus-ha (Consus Home). Its nginx proxies Home Assistant's WebSocket API
+// at <consus-ha>/api/websocket, so this speaks HA's protocol against consus-ha's address.
+//
+// It mirrors the HA_DASHBOARD dashboard (designed in consus-ha → Paneles), keeps the state of
+// every entity it shows live (subscribe_entities) and calls services. Like consus-ha, the IR air
+// conditioners created there (input_select/input_number helpers + a "consus_ac_*" automation)
+// appear as climate.* entities, and their climate.* calls are translated to those helpers.
+// Editing the dashboard in consus-ha reloads the panel: no reflash needed.
 
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "cJSON.h"
 #include "esp_err.h"
 
-#define HA_DASHBOARD     "main-dashboard"  // url_path of the Lovelace dashboard to mirror
-#define HA_MAX_ITEMS     64
-#define HA_ID_LEN        64
-#define HA_NAME_LEN      48
-#define HA_STATE_LEN     32
-
-typedef enum {
-    HA_ITEM_HEADING,  // section title
-    HA_ITEM_ENTITY,
-} ha_item_type_t;
-
-typedef enum {
-    HA_KIND_LIGHT,
-    HA_KIND_SWITCH,  // switch, fan, input_boolean: toggle
-    HA_KIND_SCENE,   // scene, script, button: run
-    HA_KIND_VACUUM,
-    HA_KIND_SENSOR,  // sensor, binary_sensor and anything else: read-only
-} ha_kind_t;
+#define HA_DASHBOARD      "panel-esp32"  // url_path of the dashboard to mirror
+#define HA_MAX_ENTITIES   128
+#define HA_ID_LEN         64
+#define HA_NAME_LEN       64
+#define HA_STATE_LEN      40
+#define HA_MAX_OPTIONS    8
+#define HA_OPTION_LEN     32
+#define HA_HISTORY_POINTS 48
 
 typedef struct {
-    ha_item_type_t type;
-    bool room;                   // heading alone in its section: a room title
-    ha_kind_t kind;
-    char entity_id[HA_ID_LEN];
-    char name[HA_NAME_LEN];      // name set on the card, may be empty
-    char friendly[HA_NAME_LEN];  // friendly_name from HA
-    char card_icon[32];          // "mdi:..." from the card, may be empty
-    bool hide_state;
-    // Live state (entities only)
-    bool has_state;
-    char state[HA_STATE_LEN];    // raw HA state, e.g. "on", "docked", "23.5"
-    char unit[12];
+    char id[HA_ID_LEN];
+    char domain[24];
+    bool exists;                 // HA knows it (or it's a consus-ha IR climate)
+    bool has_state;              // first state received
+    bool virtual_ac;             // consus-ha IR climate built from helpers
+    char state[HA_STATE_LEN];    // raw HA state: "on", "cool", "23.5"…
+    char name[HA_NAME_LEN];      // friendly_name (HA prefixes the device name)
+    char reg_name[HA_NAME_LEN];  // name the user set in the entity registry, empty = none
+    char icon[40];               // "mdi:…" attribute, may be empty
+    char unit[16];
     char device_class[24];
-    char entity_icon[32];        // "icon" attribute, may be empty
-    int brightness;              // 0..255, -1 when the entity has none
-} ha_item_t;
+    int brightness;              // light 0-255, -1 = none
+    int position;                // cover current_position 0-100, -1 = none
+    int percentage;              // fan 0-100, -1 = none
+    float volume;                // media_player 0-1, <0 = none
+    float temp_current;          // climate current_temperature, NAN = none
+    float temp_target;           // climate temperature, NAN = none
+    float humidity;              // climate current_humidity, NAN = none
+    float min, max, step;        // climate temps / number range, NAN = none
+    char fan_mode[HA_OPTION_LEN];
+    // hvac_modes (climate) or options (select/input_select)
+    char options[HA_MAX_OPTIONS][HA_OPTION_LEN];
+    int n_options;
+    char fan_modes[HA_MAX_OPTIONS][HA_OPTION_LEN];
+    int n_fan_modes;
+    char media_title[64];
+    char media_artist[48];
+    bool color_temp;             // light supports color temperature
+    bool dimmable;               // light supports brightness
+} ha_entity_t;
 
 typedef enum {
     HA_OFFLINE,      // no WiFi yet
@@ -53,32 +63,37 @@ typedef enum {
 } ha_status_t;
 
 typedef struct {
-    void (*on_layout)(void);                 // the item list was (re)built
-    void (*on_item)(int index);              // an item's live state changed
+    void (*on_layout)(void);       // a new dashboard was loaded (ha_dashboard changed)
+    void (*on_entity)(int index);  // an entity's state changed
+    void (*on_data)(void);         // template results or history arrived
     void (*on_status)(ha_status_t status, const char *detail);
 } ha_callbacks_t;
-
-typedef enum {
-    HA_ACT_TOGGLE,
-    HA_ACT_TURN_ON,
-    HA_ACT_TURN_OFF,
-    HA_ACT_BRIGHTNESS,   // value: 1..100 %
-    HA_ACT_RUN,          // scene / script / button
-    HA_ACT_VACUUM_START,
-    HA_ACT_VACUUM_PAUSE,
-    HA_ACT_VACUUM_HOME,
-} ha_action_t;
 
 // ha_init allocates the (empty) model: call it before the UI reads it. ha_start connects.
 esp_err_t ha_init(void);
 esp_err_t ha_start(const ha_callbacks_t *cb);
 
-// The model is written by the HA task: hold the lock while reading it.
+// The model is written by the HA task: hold the lock while reading it. Never take the LVGL
+// lock while holding this one (the UI takes LVGL first, then this).
 void ha_lock(void);
 void ha_unlock(void);
-int ha_item_count(void);
-const ha_item_t *ha_item(int index);
 
-// Queues a service call; safe from any task (the UI calls it from LVGL events).
-// Also updates the local state optimistically so the tile reacts at once.
-void ha_call(int index, ha_action_t action, int value);
+// Lovelace config of HA_DASHBOARD ({"views": [...]}), NULL before the first load.
+const cJSON *ha_dashboard(void);
+// True once the first state snapshot arrived: an entity that still doesn't exist, doesn't.
+bool ha_loaded(void);
+int ha_entity_find(const char *entity_id);  // index, or -1 when the dashboard doesn't use it
+const ha_entity_t *ha_entity(int index);
+// Rendered result of a markdown template used by the dashboard, NULL until HA answers.
+const char *ha_template(const char *tpl);
+// Hourly means for the last hours (oldest first) into out; returns how many, 0 = none yet.
+int ha_history(const char *entity_id, float *out, int max);
+// Asks for an entity's history (e.g. a popup opened): on_data fires when it arrives.
+void ha_want_history(const char *entity_id);
+
+// Service calls: safe from any task (the UI calls them from LVGL events). They update the local
+// state optimistically so the screen reacts at once. `data` (may be NULL) is taken over.
+void ha_call(const char *entity_id, const char *service, cJSON *data);
+// A Lovelace "perform-action"/"call-service" tap action (perform_action/service, target, data).
+// `entity_id` is the card's entity, used when the action has no target.
+void ha_perform(const cJSON *action, const char *entity_id);

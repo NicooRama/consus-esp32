@@ -1,0 +1,11 @@
+{
+  "name": "consus-esp32-mdi",
+  "private": true,
+  "description": "Regenerates main/mdi_icons.h and main/fonts/font_mdi_{24,36}.c from icons.txt",
+  "type": "module",
+  "scripts": { "gen": "node gen.mjs" },
+  "devDependencies": {
+    "@mdi/font": "7.4.47",
+    "lv_font_conv": "^1.5.3"
+  }
+}

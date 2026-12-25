@@ -25,3 +25,6 @@ void ui_set_health(backend_health_t health, const char *detail);
 
 // Backlight 10-100 % through the IO expander's PWM (its duty is inverted: 0 = full brightness).
 void ui_apply_brightness(int brightness);
+
+// Markdown -> plain text for a label (headings, bullets, bold, code marks). Caller frees.
+char *ui_markdown_to_plain(const char *md);

@@ -8,3 +8,4 @@ main/secrets.h
 # Local only: 16 MB factory flash image and the Waveshare reference repo
 backup/
 vendor/
+node_modules/

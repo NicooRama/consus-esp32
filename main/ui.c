@@ -101,7 +101,7 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, lv_color_t color, lv
 }
 
 // The agent answers in markdown for a phone screen; make it readable as plain text.
-static char *markdown_to_plain(const char *md)
+char *ui_markdown_to_plain(const char *md)
 {
     size_t len = strlen(md);
     char *out = malloc(len * 3 + 1);  // "- " can grow to the 3-byte bullet
@@ -820,7 +820,7 @@ void ui_set_voice_state(voice_state_t state)
 
 void ui_set_reply(const char *markdown)
 {
-    char *plain = markdown_to_plain(markdown);
+    char *plain = ui_markdown_to_plain(markdown);
     if (lvgl_port_lock(-1)) {
         lv_label_set_text(s_reply, plain ? plain : markdown);
         lv_obj_set_style_text_color(s_reply, COLOR_TEXT, 0);
@@ -860,7 +860,7 @@ void ui_reply_append(const char *token)
     memcpy(s_reply_buf + s_reply_len, token, n + 1);
     s_reply_len += n;
 
-    char *plain = markdown_to_plain(s_reply_buf);
+    char *plain = ui_markdown_to_plain(s_reply_buf);
     if (lvgl_port_lock(-1)) {
         lv_label_set_text(s_reply, plain ? plain : s_reply_buf);
         lvgl_port_unlock();

@@ -98,7 +98,8 @@ void app_main(void)
 
     const ha_callbacks_t ha_cb = {
         .on_layout = ui_home_on_layout,
-        .on_item = ui_home_on_item,
+        .on_entity = ui_home_on_entity,
+        .on_data = ui_home_on_data,
         .on_status = ui_home_on_status,
     };
     err = ha_start(&ha_cb);
